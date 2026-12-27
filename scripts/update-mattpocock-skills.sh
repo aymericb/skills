@@ -78,7 +78,7 @@ if [[ "$(git rev-parse HEAD)" == "$before" ]]; then
     echo "${prefix} already up to date with ${upstream_ref} (${upstream_sha})"
 else
     echo "Updated ${prefix} to ${upstream_ref} (${upstream_sha}):"
-    git log --oneline --no-merges "${before}..HEAD" | head -20
+    git log --oneline --no-merges "${before}..HEAD" | head -20 || true
 fi
 
 if [[ "$sync_marketplace" -eq 1 ]]; then
