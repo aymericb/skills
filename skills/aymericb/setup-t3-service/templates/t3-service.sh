@@ -8,6 +8,8 @@ t3_host="${T3_HOST:-0.0.0.0}"
 t3_port="${T3_PORT:-3773}"
 t3_cwd="${T3_CWD:-__WORKSPACE_FOLDER__}"
 t3_orb_host="${T3_ORB_HOST:-__CONTAINER_HOSTNAME__.orb.local}"
+# Only present when the container was set up with Tailscale.
+tailscale_script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/tailscale.sh"
 pid_file="/tmp/t3-service.pid"
 log_file="/tmp/t3-serve.log"
 
@@ -30,8 +32,14 @@ start() {
             # The npm launcher spawns a native t3 binary; if only the launcher
             # dies the binary keeps the port, so clear leftovers in our group.
             pkill -g \$\$ -f '[@]t3code/t3-' 2>/dev/null && sleep 1
-            echo \"[\$(date -Is)] starting t3 serve on ${t3_host}:${t3_port}\"
-            t3 serve --mode web --host '${t3_host}' --port '${t3_port}' --no-browser '${t3_cwd}' || true
+            # Publish over HTTPS on the tailnet if this container is signed in to Tailscale.
+            # Checked on every (re)start, so restarting after signing in turns it on.
+            serve_flags=()
+            if [ -f '${tailscale_script}' ] && bash '${tailscale_script}' logged-in; then
+                serve_flags=(--tailscale-serve)
+            fi
+            echo \"[\$(date -Is)] starting t3 serve on ${t3_host}:${t3_port} \${serve_flags[*]}\"
+            t3 serve --mode web --host '${t3_host}' --port '${t3_port}' \"\${serve_flags[@]}\" --no-browser '${t3_cwd}' || true
             echo \"[\$(date -Is)] t3 serve exited; restarting in 2s\"
             sleep 2
         done
@@ -61,7 +69,7 @@ status() {
     return 0
 }
 
-# Start the service if needed, then print the most recent pairing token/URL.
+# Start the service if needed, then mint and print a fresh pairing token/URL.
 pair() {
     local offset=0
     if ! isRunning; then
@@ -69,17 +77,27 @@ pair() {
         start
     fi
     local deadline=$((SECONDS + 30))
-    until tail -c "+$((offset + 1))" "$log_file" 2>/dev/null | grep -q '^Pairing URL:'; do
+    # Not `grep -q`: it exits on the first match, and on a large log tail then
+    # dies of SIGPIPE, which pipefail reports as "not found".
+    until tail -c "+$((offset + 1))" "$log_file" 2>/dev/null | grep '^T3 Code server is ready' >/dev/null; do
         if [ "$SECONDS" -ge "$deadline" ]; then
-            echo "Timed out waiting for pairing URL; see $log_file" >&2
+            echo "Timed out waiting for the T3 server; see $log_file" >&2
             return 1
         fi
         sleep 0.5
     done
-    local lines
-    lines=$(tail -c "+$((offset + 1))" "$log_file" | grep -E '^(Token|Pairing URL):' | tail -n 2)
-    echo "$lines"
-    echo "$lines" | sed -nE "s#^Pairing URL: (https?://)[^:/]+#OrbStack URL: \1${t3_orb_host}#p"
+    # Don't hand out the token `t3 serve` prints at startup: its client session
+    # lasts one hour and cannot be renewed. Sessions from tokens minted here are
+    # renewable. Each token is valid 5 minutes, single use, and works on every
+    # URL; --base-url only shapes the printed link.
+    local out token
+    out=$(t3 auth pairing create --label "t3-service pair" --base-url "http://${t3_orb_host}:${t3_port}")
+    echo "$out" | grep -E '^(Token|Expires at):'
+    token=$(echo "$out" | sed -nE 's/^Token: *//p')
+    echo "OrbStack URL:  http://${t3_orb_host}:${t3_port}/pair#token=${token}"
+    if [ -f "$tailscale_script" ] && bash "$tailscale_script" logged-in; then
+        echo "Tailscale URL: https://$(bash "$tailscale_script" dns-name)/pair#token=${token}"
+    fi
 }
 
 case "${1:-start}" in
